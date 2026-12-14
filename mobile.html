@@ -121,6 +121,7 @@ table.sched td.me { color:#0369a1; font-weight:700; background:#e0f2fe; }
       <div class="stat"><div class="v" id="stPower">-</div><div class="k">本周电量</div></div>
     </div>
   </div>
+  <div class="menu-item" onclick="go('exams')"><div><div class="t">⏰ 待考试 <span id="examBadge" style="display:none;background:#DC2626;color:#fff;border-radius:10px;padding:0 7px;font-size:12px;margin-left:4px">0</span></div><div class="d">管理员布置的限时考试，在规定时间内完成，次数有限</div></div><span class="arrow">›</span></div>
   <div class="menu-item" onclick="go('quiz')"><div><div class="t">📝 在线答题</div><div class="d">选题库刷题，自动判分，错题同步回电脑</div></div><span class="arrow">›</span></div>
   <div class="menu-item" onclick="loadWrongBook()"><div><div class="t">📕 错题本</div><div class="d">历次错题汇总，支持错题重刷</div></div><span class="arrow">›</span></div>
   <div class="menu-item" onclick="loadRecords()"><div><div class="t">📊 考试记录</div><div class="d">成绩、短板分析与AI点评</div></div><span class="arrow">›</span></div>
@@ -132,6 +133,8 @@ table.sched td.me { color:#0369a1; font-weight:700; background:#e0f2fe; }
 
 <!-- 答题 -->
 <div class="page" id="page-quiz"></div>
+<!-- 待考试 -->
+<div class="page" id="page-exams"></div>
 <!-- 错题本 -->
 <div class="page" id="page-wrong"></div>
 <!-- 记录 -->
@@ -155,20 +158,22 @@ table.sched td.me { color:#0369a1; font-weight:700; background:#e0f2fe; }
 
 <script>
 /* ================= 状态与工具 ================= */
-var APP_VER='20260930b-gitee';
+var APP_VER='20261013a';
 /* ★★★ 云端配置（已内嵌，打开自动同步）★★★
-   读取顺序：先 GitHub Gist（与电脑端主同步一致、数据最新），
-   连不上/超时时自动回退 Gitee 码云（国内直连兜底）；上传也是同样顺序。
-   【GitHub Gist】换 Gist ID / Token：改下面 BUILTIN_GIST / BUILTIN_TOKEN 两行；
-   【Gitee 码云】换用户名/仓库名/令牌：改 BUILTIN_GITEE_OWNER / BUILTIN_GITEE_REPO / BUILTIN_GITEE_TOKEN 三行；
-   保存后重新发到手机覆盖旧文件即可（或在电脑端软件点「更新手机版网页」发布）。 */
+   读取顺序：GitHub Gist API（匿名凭ID可读，与电脑端主同步一致、数据最新）
+   → GitHub 静态直链（api 域名被网络掐时兜底）→ Gitee 码云（国内直连兜底）。
+   只有 GitHub 全程连不上时才用 Gitee，若备份较旧会明确提示日期，不会拿旧数据冒充最新。
+   【GitHub Gist】换 Gist ID / Token / 用户名：改下面三行；
+   【Gitee 码云】换用户名/仓库名/令牌：改 BUILTIN_GITEE_OWNER / REPO / TOKEN 三行；
+   保存后在电脑端软件点「更新手机版网页」发布即可（APP_VER 变化会强制手机加载新版）。 */
 var BUILTIN_BACKEND='gist';
+var BUILTIN_GIST_USER='Pankz3249';
 var BUILTIN_GIST ='6da3d6164011a3f42de66c3ad484dc28';
 var BUILTIN_TOKEN='';
 var BUILTIN_GITEE_OWNER='Pankz3249';
 var BUILTIN_GITEE_REPO='D2pdgdz';
 var BUILTIN_GITEE_TOKEN='b97e63aa939745685487926599c25a38';
-var S = { cfg:null, data:null, banks:{}, power:[], demo:false };
+var S = { cfg:null, data:null, banks:{}, power:[], demo:false, _srvOffset:0 };
 var $ = function(id){ return document.getElementById(id); };
 function toast(m, ms){ var t=$('toast'); t.innerHTML=m; t.style.display='block'; clearTimeout(t._h); t._h=setTimeout(function(){ t.style.display='none'; }, ms||2400); }
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
@@ -181,6 +186,7 @@ function loadCfg(){
   saved=saved||{};
   S.cfg={
     backend:(BUILTIN_BACKEND||saved.backend||'gist').trim(),
+    gistUser:(BUILTIN_GIST_USER||saved.gistUser||'Pankz3249').trim(),
     gist:(BUILTIN_GIST||saved.gist||'').trim(),
     token:(BUILTIN_TOKEN||saved.token||'').trim(),
     gOwner:(BUILTIN_GITEE_OWNER||saved.gOwner||'').trim(),
@@ -220,12 +226,13 @@ function go(p){
   document.querySelectorAll('.page').forEach(function(e){ e.classList.remove('active'); });
   $('page-'+p).classList.add('active');
   var tabs=document.querySelectorAll('#tabbar div');
-  var idx={home:0,dynamic:0,quiz:1,wrong:2,records:3,set:4}[p];
+  var idx={home:0,dynamic:0,exams:0,quiz:1,wrong:2,records:3,set:4}[p];
   tabs.forEach(function(t,i){ t.classList.toggle('on', i===idx); });
   window.scrollTo(0,0);
   if(p!=='transfer'&&typeof trStop==='function'){ trStop(); }
   if(p==='home') renderHome();
   if(p==='set') renderSet();
+  if(p==='exams') _renderExamTasks();
   if(p==='quiz' && !$('qz-list')) renderQuizHome();
 }
 
@@ -268,32 +275,92 @@ function withTimeout(p, ms, label){
   return Promise.race([p, timer]).then(function(v){ clearTimeout(t); return v; },
                                        function(e){ clearTimeout(t); throw e; });
 }
-function gistPull(){
+/* 服务器时间：用响应头 Date 计算与本机时钟的偏移，待考试时间窗口一律以服务器时间为准，
+   学员改手机时钟不能提前/延后开考。取不到头时偏移为 0，静默降级本机时间。 */
+function rememberSrvDate(hdr){
+  var t=Date.parse(hdr||'');
+  if(!isNaN(t)){ S._srvOffset=t-Date.now(); }
+}
+function serverNow(){ return Date.now()+(S._srvOffset||0); }
+/* 时间字符串 'YYYY-MM-DD HH:MM:SS' 解析为 Date；把 - 换成 / 兼容 iOS Safari */
+function parseDT(s){
+  var d=new Date(String(s==null?'':s).replace(/-/g,'/'));
+  return isNaN(d.getTime())?null:d;
+}
+function gistApiPull(){
   return withTimeout(
     fetch('https://api.github.com/gists/'+encodeURIComponent(S.cfg.gist)+'?t='+Date.now(),
           { headers: gistHeaders(), cache:'no-store' })
-      .then(function(r){ if(!r.ok) throw new Error('GitHub返回 '+r.status+(r.status===401?'（Token无效）':r.status===404?'（Gist ID无效）':'')); return r.json(); })
+      .then(function(r){ if(!r.ok) throw new Error('GitHub返回 '+r.status+(r.status===401?'（Token无效）':r.status===404?'（Gist ID无效）':'')); rememberSrvDate(r.headers.get('date')); return r.json(); })
       .then(function(g){
         var files={};
         Object.keys(g.files||{}).forEach(function(name){ files[name]=(g.files[name]&&g.files[name].content)||''; });
-        absorbCloudFiles(files);
-      }), 8000, 'GitHub 连接超时');
+        return {name:'GitHub', files:files};
+      }), 10000, 'GitHub 连接超时');
+}
+/* Gist 静态直链兜底：api.github.com 在部分蜂窝网络被掐时，
+   gist.githubusercontent.com 仍可能直连；匿名凭 Gist ID 即可读（无需 Token）。
+   只抓核心两个文件，保证电量/成绩/首页数据可用。 */
+function gistRawPull(){
+  var user=encodeURIComponent(S.cfg.gistUser||'Pankz3249');
+  var base='https://gist.githubusercontent.com/'+user+'/'+encodeURIComponent(S.cfg.gist)+'/raw/';
+  function one(name){
+    return withTimeout(fetch(base+name+'?t='+Date.now(), {cache:'no-store'})
+      .then(function(r){ if(!r.ok) throw new Error('raw '+r.status); rememberSrvDate(r.headers.get('date')); return r.text(); })
+      .then(function(txt){ var o={}; o[name]=txt; return o; }), 10000, 'GitHub 直链超时');
+  }
+  return Promise.all([one('data.json'), one('power_history.json')])
+    .then(function(arr){ var files={}; arr.forEach(function(o){ Object.assign(files,o); });
+                         return {name:'GitHub直连', files:files}; });
+}
+function _freshness(files){
+  /* 数据"新旧"评分：优先电量历史最新记录时间，其次记录条数、成绩条数 */
+  var s=0;
+  try{
+    var ph=JSON.parse(files['power_history.json']||'[]');
+    if(ph.length){ s=Number(String(ph[ph.length-1].time||'').replace(/\D/g,''))*100+ph.length; }
+  }catch(e){}
+  try{ var d=JSON.parse(files['data.json']||'{}'); s+=Math.min((d.exam_scores||[]).length,99); }catch(e){}
+  return s;
+}
+function _powerLatest(files){
+  try{ var ph=JSON.parse((files&&files['power_history.json'])||'[]');
+       return ph.length?String(ph[ph.length-1].time||''):''; }catch(e){ return ''; }
 }
 /* 通道顺序：先 GitHub Gist（与电脑端主同步一致，数据最新）；
    失败/超时自动回退 Gitee 码云（国内直连兜底）。两通道配置都在本文件内置。 */
 function cloudPull(){
   if(S.demo){ return Promise.resolve(); }
   var jobs=[];
-  if(S.cfg.backend!=='gitee'&&S.cfg.gist){ jobs.push({n:'GitHub', f:gistPull}); }
-  if(S.cfg.gOwner&&S.cfg.gRepo){ jobs.push({n:'Gitee', f:giteePull}); }
+  if(S.cfg.backend!=='gitee'&&S.cfg.gist){ jobs.push(gistApiPull, gistRawPull); }
+  if(S.cfg.gOwner&&S.cfg.gRepo){ jobs.push(giteePull); }
   if(!jobs.length){ return Promise.reject(new Error('云端未配置')); }
-  var lastErr=null;
+  S._pullStale='';
+  var lastErr=null, got=null;
   function next(i){
-    if(i>=jobs.length){ return Promise.reject(lastErr||new Error('所有云端通道均不可用')); }
-    return jobs[i].f().then(function(){ S._pullBackend=jobs[i].n; })
-      .catch(function(e){ lastErr=e; return next(i+1); });
+    if(i>=jobs.length){ return Promise.resolve(got); }
+    return jobs[i]().then(function(res){ return res; }, function(e){ lastErr=e; return null; })
+      .then(function(res){
+        if(res){
+          if(!got || _freshness(res.files)>_freshness(got.files)){ got=res; }
+          if(/GitHub/.test(res.name)){ return got; }  /* 主通道成功即收，不再看旧备份 */
+        }
+        return next(i+1);
+      });
   }
-  return next(0);
+  return next(0).then(function(res){
+    if(!res) throw lastErr||new Error('所有云端通道均不可用');
+    var latest=_powerLatest(res.files);
+    var ageDays=latest?((Date.now()-new Date(latest.replace(/-/g,'/')).getTime())/86400000):999;
+    absorbCloudFiles(res.files);
+    S._pullBackend=res.name;
+    if(!/GitHub/.test(res.name) && ageDays>7){
+      S._pullStale=latest.slice(0,10);
+      setTimeout(function(){
+        toast('当前网络连不上 GitHub，显示的是 Gitee 备份数据（截至 '+S._pullStale+'），建议换网络后点↻刷新',5200);
+      },400);
+    }
+  });
 }
 function gistPatchData(newData){
   return withTimeout(
@@ -320,7 +387,7 @@ function giteeApi(path, opt){
   return fetch(url, { method:opt.method||'GET', cache:'no-store',
     headers: opt.body?{'Content-Type':'application/json'}:{},
     body: opt.body?JSON.stringify(opt.body):undefined })
-    .then(function(r){ return r.json().then(function(j){ return {ok:r.ok, status:r.status, json:j}; }); });
+    .then(function(r){ rememberSrvDate(r.headers.get('date')); return r.json().then(function(j){ return {ok:r.ok, status:r.status, json:j}; }); });
 }
 function b64ToUtf8(b64){
   var bin=atob(String(b64||'').replace(/\s/g,''));
@@ -354,7 +421,7 @@ function giteePull(){
   }).then(function(list){
     var files={};
     (list||[]).forEach(function(it){ if(it&&it.name){ files[it.name]=it.content; } });
-    absorbCloudFiles(files);
+    return {name:'Gitee', files:files};
   });
 }
 function giteePatchData(newData){
@@ -712,6 +779,10 @@ function openTransfer(){
 }
 
 /* ================= 演示数据 ================= */
+function demoDT(addMin){
+  var d=new Date(Date.now()+addMin*60000);
+  return d.toLocaleString('sv-SE',{hour12:false}).replace('T',' ');
+}
 function startDemo(){
   S.demo=true;
   S.data={ '本周电量':12.56,'上周电量':11.9,'电量环比':5.5,'去年同期电量':13.2,'电量同比':-4.8,
@@ -722,7 +793,18 @@ function startDemo(){
        question_results:[
          {num:1,type:'单选题',question:'演示：空气中允许的氧气体积分数下限是？',score:10,user_answer:'C',correct_answer:'C',is_correct:true,analysis:'受限空间作业氧含量应为19.5%~23.5%。',options:['17%','18%','19.5%','21%']},
          {num:2,type:'判断题',question:'演示：雷电天气可以进行倒闸操作。',score:10,user_answer:'错误',correct_answer:'错误',is_correct:true,analysis:'雷电时严禁倒闸操作。',options:[]},
-         {num:3,type:'单选题',question:'演示：下列哪项属于重大隐患判定标准？',score:10,user_answer:'A',correct_answer:'B',is_correct:false,analysis:'演示解析',options:['选项A','选项B','选项C','选项D']}]}],
+         {num:3,type:'单选题',question:'演示：下列哪项属于重大隐患判定标准？',score:10,user_answer:'A',correct_answer:'B',is_correct:false,analysis:'演示解析',options:['选项A','选项B','选项C','选项D']}]},
+      /* 待考试演示：进行中、共 2 次机会、演示考生已用 1 次（80 分）*/
+      {id:'tdemo1',examinee:'演示考生',score:80,total_score:100,date:demoDT(-15),question_bank:'演示题库',accuracy:80,qualification_level:'合格',
+       task_id:'t_demo',task_name:'10月安全规程演示考试',attempt:1,
+       analysis_by_type:{'单选题':{got:80,total:100}},wrong_questions:[],question_results:[],source:'手机版'}],
+    '考试安排':[
+      {id:'t_demo',name:'10月安全规程演示考试',bank:'演示题库',
+       start:demoDT(-10),end:demoDT(120),max_attempts:2,pass_score:60,final_rule:'max',
+       deleted:false,created_at:demoDT(-60),mode:'随机出题',shuffleOpts:false,mix:false,
+       total:100,minutes:30,
+       types:{'单选题':{on:true,n:''},'多选题':{on:true,n:''},'判断题':{on:true,n:''},'填空题':{on:false,n:''},'简答题':{on:false,n:''}}}],
+    '题库分类':{categories:[{id:'c_demo',name:'安全培训',sort:1}],assign:{'演示题库':'c_demo'}},
     '值班表_手机同步':{year:2026,month:9,generated_at:'2026-09-01 08:00:00',days:[
       {day:1,week:'二',ke:'朱翔鹏',airport:'崔怀旭',white:'白班、朱翔鹏'},{day:2,week:'三',ke:'王勃',airport:'朱翔鹏',white:'白班、王勃'},{day:3,week:'四',ke:'崔怀旭',airport:'王勃',white:'白班、崔怀旭'}]}};
   S.banks={'演示题库':[
@@ -747,12 +829,13 @@ function fmtPower(v){
 /* 临/双飞线是电能表读数，按电脑端 fmt_reading 口径保持原始输入精度，不四舍五入 */
 function fmtReading(v){ return (v===undefined||v===null||v==='')?'-':v; }
 
-/* ---- 本周电量取数：与电脑端 calculation_manager 完全同口径 ----
+/* ---- 本周电量取数：与电脑端 calculation_manager / 看板 refresh_power_kpi 同口径 ----
    1) ISO 周年/周序号（周一为一周起点），等价 Python date.isocalendar()
    2) 指定周内取 time 最新、weekly_power 非空的历史记录（=电脑端 _find_week_record）
    3) 本周/上周/去年同期分别按"今天、今天-7天、今天-364天"所在 ISO 周定位
-   4) 该周无记录时回退 data.json 快照字段（电脑端读数回填也是这个回退）
-   —— 直接读 data['本周电量'] 会显示几周前最后一次计算的旧值（如15.58） */
+   4) 该周无记录时，回退到【最新一条历史记录】（电脑端看板也是取最新记录），
+      绝不回退 data['本周电量'] 快照——那是手动点"计算本周电量"才写入的陈旧值
+      （如 15.58，是 2026-09-07 那次的，之后再没更新过） */
 function isoYW(d){
   var t=new Date(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate()));
   var dow=t.getUTCDay()||7;
@@ -774,28 +857,49 @@ function findWeekPowerRecord(yw){
   });
   return best;
 }
+/* 取最新一条有 weekly_power 的历史记录（不区分周），与电脑端看板 refresh_power_kpi 同口径。
+   传 beforeYW 时只取该 ISO 周之前的记录，用于"上周无记录"时回退最近一次。 */
+function latestPowerRecord(beforeYW){
+  var best=null;
+  (S.power||[]).forEach(function(r){
+    if(r.weekly_power===null||r.weekly_power===undefined) return;
+    var d=powerRecDate(r); if(!d) return;
+    if(beforeYW){
+      var iw=isoYW(d);
+      if(iw[0]>beforeYW[0]||(iw[0]===beforeYW[0]&&iw[1]>=beforeYW[1])) return;
+    }
+    if(!best||String(r.time)>String(best.time)) best=r;
+  });
+  return best;
+}
 function shiftDays(n){ var d=new Date(); d.setDate(d.getDate()+n); return d; }
 function powerView(){
   var d=S.data||{};
-  var thisR=findWeekPowerRecord(isoYW(new Date()));
+  var thisYW=isoYW(new Date());
+  var thisR=findWeekPowerRecord(thisYW);
   var lastR=findWeekPowerRecord(isoYW(shiftDays(-7)));
   var yoyR =findWeekPowerRecord(isoYW(shiftDays(-364)));
+  /* 本周无记录时回退到最新一条历史记录（电脑端看板同口径），
+     绝不读 data['本周电量'] 快照——那是手动点"计算"才更新的陈旧值（如15.58） */
+  var weekR=thisR||latestPowerRecord();
+  var lastR2=lastR||latestPowerRecord(thisYW);
   function pick(rec,key,snapKey){
     if(rec&&rec[key]!==null&&rec[key]!==undefined&&rec[key]!=='') return rec[key];
     return d[snapKey];
   }
-  /* 临/双飞线读数：本周记录有读数用记录值，否则回退快照（电脑端 get_week_readings 同款） */
-  var lin=(thisR&&thisR.lin_reading!=null)?thisR.lin_reading:d['本周临飞线电量'];
-  var shuang=(thisR&&thisR.shuang_reading!=null)?thisR.shuang_reading:d['本周双飞线电量'];
+  /* 临/双飞线读数：取 weekR 记录的读数，否则回退快照（电脑端 get_week_readings 同款） */
+  var lin=(weekR&&weekR.lin_reading!=null)?weekR.lin_reading:d['本周临飞线电量'];
+  var shuang=(weekR&&weekR.shuang_reading!=null)?weekR.shuang_reading:d['本周双飞线电量'];
+  var srcTime=thisR?thisR.time:(weekR?weekR.time:'');
   return {
-    week: pick(thisR,'weekly_power','本周电量'),
-    last: pick(lastR,'weekly_power','上周电量'),
-    ratio: pick(thisR,'ratio','电量环比'),
-    yoy: pick(thisR,'yoy','电量同比'),
+    week: pick(weekR,'weekly_power','本周电量'),
+    last: pick(lastR2,'weekly_power','上周电量'),
+    ratio: pick(weekR,'ratio','电量环比'),
+    yoy: pick(weekR,'yoy','电量同比'),
     sameLastYear: pick(yoyR,'weekly_power','去年同期电量'),
     lin:lin, shuang:shuang,
-    source: thisR?'history':'snapshot',
-    time: thisR?thisR.time:''
+    source: thisR?'history':(weekR?'latest':'snapshot'),
+    time: srcTime
   };
 }
 function refreshHomeStats(){
@@ -806,7 +910,9 @@ function refreshHomeStats(){
   $('stWrong').textContent=Object.keys(wset).length;
   $('stBank').textContent=Object.keys(S.banks).length;
   $('stPower').textContent=fmtPower(powerView().week);
-  $('syncTime').textContent=S.demo?'演示模式':(S._pullTime?('数据拉取于 '+S._pullTime+(S._pullBackend?(' · '+S._pullBackend):'')):'');
+  var _t=S._pullTime?('数据拉取于 '+S._pullTime+(S._pullBackend?(' · '+S._pullBackend):'')):'';
+  if(S._pullStale){ _t+=(' · 备份数据截至 '+S._pullStale); }
+  $('syncTime').textContent=S.demo?'演示模式':_t;
 }
 /* 首页手动刷新：重新拉云端，刷新概览；电量面板展开着就一起重渲染 */
 function homeRefresh(el){
@@ -814,7 +920,7 @@ function homeRefresh(el){
   if(!hasCloudCfg()){ toast('请先在「设置」里配置云端'); return; }
   if(el){ el.textContent='↻ 刷新中…'; }
   cloudPull().then(function(){
-    refreshHomeStats(); renderQuizHome();
+    refreshHomeStats(); renderQuizHome(); refreshExamBadge();
     if($('pw-view')){ renderPower(); }
     if(el){ el.textContent='↻ 刷新'; }
     toast('✓ 已刷新到最新数据',1500);
@@ -829,7 +935,7 @@ function maybeAutoRefresh(){
   if(S.demo||!hasCloudCfg()){ return; }
   if(Date.now()-(S._lastPullTs||0)<20000){ return; }
   cloudPull().then(function(){
-    refreshHomeStats();
+    refreshHomeStats(); refreshExamBadge();
     if($('pw-view')){ renderPower(); }
   }).catch(function(){});
 }
@@ -840,6 +946,7 @@ document.addEventListener('visibilitychange', function(){
 function renderHome(){
   $('homeNotCfg').style.display = (S.demo||S.data)?'none':'block';
   if(S.data) refreshHomeStats();
+  refreshExamBadge();
 }
 
 /* ================= 答题 ================= */
@@ -875,13 +982,35 @@ function qkPick(arr){
   var names=arr.map(function(i){ return TYPE_KEYS[i]; }).join('、');
   toast('已设为只做：'+names,1800);
 }
+/* 题库下拉：按 data['题库分类'] 输出 optgroup；分类缺失/全空时回退单层 option。
+   提交值仍是题库名（option 文本），buildExam 链路不变；悬挂归属（分类被删）归入未分类。 */
+function bankSelectHtml(names,cur){
+  function plain(list){
+    return list.map(function(n){ return '<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>'; }).join('');
+  }
+  var cd=(S.data&&S.data['题库分类'])||{};
+  var cats=Array.isArray(cd.categories)?cd.categories:[];
+  var assign=(cd.assign&&typeof cd.assign==='object')?cd.assign:{};
+  if(!cats.length){ return plain(names); }
+  var used={}, html='';
+  cats.slice().sort(function(a,b){ return (Number(a.sort)||0)-(Number(b.sort)||0); }).forEach(function(c){
+    var list=names.filter(function(n){ return assign[n]===c.id; });
+    if(!list.length) return;
+    html+='<optgroup label="'+esc(c.name||'未命名分类')+'">'+plain(list)+'</optgroup>';
+    list.forEach(function(n){ used[n]=1; });
+  });
+  var un=names.filter(function(n){ return !used[n]; });
+  if(un.length){ html+='<optgroup label="未分类">'+plain(un)+'</optgroup>'; }
+  return html||plain(names);
+}
 function renderQuizHome(){
   if(!S.data && !S.demo){ $('page-quiz').innerHTML='<div class="card"><h3>请先配置</h3><div class="hint">到「设置」填好 Gist ID 和 Token 后，点右上角"拉取数据"再来答题。</div><button class="btn" onclick="pullNow()">立即拉取数据</button></div>'; return; }
   var names=Object.keys(S.banks);
   var cur=S.data&&S.data['当前题库文件']?String(S.data['当前题库文件']).replace(/\.json$/i,'').replace(/^.*[\\\/]/,''):'';
   if(!names.length && S.data && Array.isArray(S.data['题库']) && S.data['题库'].length){ S.banks[cur||'当前题库']=S.data['题库']; names=Object.keys(S.banks); }
   if(!names.length){ $('page-quiz').innerHTML='<div class="card"><h3>没有可用题库</h3><div class="hint">云端 Gist 中未识别到题库文件（题库为包含 question 字段的 JSON 数组）。请在电脑端先上传数据。</div></div>'; return; }
-  var opts=names.map(function(n){ return '<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>'; }).join('');
+  /* 题库按管理员定义的「题库分类」分组下拉；没有任何分类时回退为单层旧形态 */
+  var bankOpts=bankSelectHtml(names,cur);
   var c=examCfg();
   var bankCount={}; names.forEach(function(n){ var cnt={}; (S.banks[n]||[]).forEach(function(q){ var t=q.type||'未知'; cnt[t]=(cnt[t]||0)+1; }); bankCount[n]=cnt; });
   var bankInfo=names.map(function(n){
@@ -894,7 +1023,7 @@ function renderQuizHome(){
   }).join('');
   $('page-quiz').innerHTML=
     '<div class="card"><h3>开始答题</h3>'+
-    '<label>选择题库</label><select id="qz-bank">'+opts+'</select>'+
+    '<label>选择题库</label><select id="qz-bank">'+bankOpts+'</select>'+
     '<div class="hint">各题库题量：'+esc(bankInfo)+'</div>'+
     '<label>出题模式</label><select id="qz-order"><option'+(c.mode==='顺序出题'?' selected':'')+'>顺序出题</option><option'+(c.mode==='随机出题'?' selected':'')+'>随机出题</option></select>'+
     '<label>答题人</label><input id="qz-name" value="'+esc(S.cfg.name||'')+'" placeholder="考生姓名（成绩将记到该名下）">'+
@@ -980,13 +1109,24 @@ function buildExam(bank,cfg){
   if(cfg.shuffleOpts){ exam=exam.map(shuffleOpts); }
   return exam;
 }
-function startQuiz(bank, qs, name, minutes, totalMarks){
+function startQuiz(bank, qs, name, minutes, totalMarks, opts){
+  opts=opts||{};
   if(QZ&&QZ.tid){ clearInterval(QZ.tid); }
   var orig=0; qs.forEach(function(q){ orig+=parseFloat(q.score)||1; });
   var factor=(totalMarks&&orig>0)?(totalMarks/orig):1;
   qs.forEach(function(q){ q._sc=Math.round((parseFloat(q.score)||1)*factor*10)/10; });
+  /* 截止时间：单场时长 vs 待考试窗口结束（换算回本机时刻），取更早者；
+     窗口一到无论单场时长是否用完都自动交卷 */
+  var endAt=(minutes&&minutes>0)?(Date.now()+minutes*60000):0;
+  if(opts.task){
+    var e=parseDT(opts.task.end);
+    if(e){
+      var hardEnd=e.getTime()-(S._srvOffset||0);
+      if(!endAt||hardEnd<endAt){ endAt=hardEnd; }
+    }
+  }
   QZ={bank:bank,qs:qs,name:name,cur:0,ans:{},done:false,
-      endAt:(minutes&&minutes>0)?(Date.now()+minutes*60000):0,tid:0};
+      endAt:endAt,tid:0, task:opts.task||null, attempt:opts.attempt||0, _rec:null};
   go('quiz'); renderQ();
   QZ.tid=setInterval(function(){
     if(!QZ){ return; }
@@ -1183,6 +1323,20 @@ function submitQuiz(force){
   score=Math.round(score*10)/10; total=Math.round(total*10)/10;
   var acc=total?Math.round(score/total*1000)/10:0;
   QZ.result={score:score,total:total,acc:acc,wrongs:wrongs,byType:byType,level:levelOf(acc),results:results};
+  /* 交卷即固定本次上传记录（含随机 id）；重试上传复用同一记录，避免网络卡顿时重复成绩。
+     待考试记录带 task_id/task_name/attempt，question_bank 用题库原名，次数以云端条数为准。 */
+  var rec={
+    id:String(serverNow())+'_'+Math.random().toString(36).slice(2,6),
+    examinee:QZ.name, score:score, total_score:total,
+    date:new Date(serverNow()).toLocaleString('sv-SE',{hour12:false}).replace('T',' '),
+    question_bank:QZ.task?QZ.task.bank:(QZ.bank+'（手机）'),
+    accuracy:acc, qualification_level:levelOf(acc),
+    analysis_by_type:byType, wrong_questions:wrongs, question_results:results, source:'手机版'
+  };
+  if(QZ.task){
+    rec.task_id=QZ.task.id; rec.task_name=QZ.task.name; rec.attempt=QZ.attempt||0;
+  }
+  QZ._rec=rec;
   renderResult();
 }
 function renderReplay(results){
@@ -1199,9 +1353,15 @@ function renderReplay(results){
 }
 function renderResult(){
   var r=QZ.result;
+  var taskLine='';
+  if(QZ.task){
+    var pok=Number(r.score)>=QZ.task.pass_score;
+    taskLine='<div class="hint" style="margin-top:6px">📝 '+esc(QZ.task.name)+' · 第 '+QZ.attempt+' 次考试（共 '+QZ.task.max_attempts+' 次机会）<br>'+
+      '合格线 '+QZ.task.pass_score+' 分：<b style="color:'+(pok?'#16A34A':'#DC2626')+'">'+(pok?'合格':'不合格')+'</b> · 最终成绩'+(QZ.task.final_rule==='last'?'取最后一次':'取最高分')+'</div>';
+  }
   var h='<div class="card center"><div class="tag">本次成绩</div><div class="big-score">'+r.score+'<span style="font-size:18px;color:#8a97a8">/'+r.total+'</span></div>'+
     '<div style="margin-top:6px"><span class="badge '+(r.acc>=90?'b-good':(r.acc>=75?'b-mid':'b-bad'))+'">'+r.level+' · 正确率 '+r.acc+'%</span></div>'+
-    '<div class="hint">答题人：'+esc(QZ.name)+' · 题库：'+esc(QZ.bank)+'</div></div>';
+    '<div class="hint">答题人：'+esc(QZ.name)+' · 题库：'+esc(QZ.bank)+'</div>'+taskLine+'</div>';
   h+='<div class="card"><h3>各题型得分率</h3>';
   Object.keys(r.byType).forEach(function(t){
     var bt=r.byType[t], p=bt.total?Math.round(bt.got/bt.total*100):0;
@@ -1218,7 +1378,9 @@ function renderResult(){
   h+='</div>';
   h+=renderReplay(r.results);
   h+='<button class="btn accent" id="btn-upload">'+(S.demo?'演示模式不能上传':'上传成绩到云端（同步回电脑）')+'</button>';
-  h+='<button class="btn plain" onclick="renderQuizHome();go(\'quiz\')">再来一轮</button>';
+  h+= QZ.task
+    ? '<button class="btn plain" onclick="go(\'exams\')">返回待考试</button>'
+    : '<button class="btn plain" onclick="renderQuizHome();go(\'quiz\')">再来一轮</button>';
   $('page-quiz').innerHTML=h;
   var ub=$('btn-upload');
   ub.onclick=function(){
@@ -1231,18 +1393,255 @@ function renderResult(){
 function doUpload(){
   if(S.demo) return Promise.reject(new Error('演示模式不能上传'));
   if(!S.cfg.token) return Promise.reject(new Error('本机未配置Token：到「设置」粘贴一次Token（保存后即可上传成绩，浏览数据不需要它）'));
-  var r=QZ.result;
-  var rec={
-    id:String(Date.now()), examinee:QZ.name, score:r.score, total_score:r.total,
-    date:new Date().toLocaleString('sv-SE',{hour12:false}).replace('T',' '),
-    question_bank:QZ.bank+'（手机）', accuracy:r.acc, qualification_level:r.level,
-    analysis_by_type:r.byType, wrong_questions:r.wrongs, question_results:r.results, source:'手机版'
-  };
+  if(!QZ._rec) return Promise.reject(new Error('成绩数据缺失，请重新交卷'));
+  var rec=QZ._rec, task=QZ.task;
+  /* 上传前重新拉云端：待考试次数以云端同任务同姓名的记录条数为权威，
+     换手机/重复交卷都不能超过管理员设定的次数 */
   return cloudPull().then(function(){
     var d=S.data||{}; if(!Array.isArray(d.exam_scores)) d.exam_scores=[];
+    if(d.exam_scores.some(function(x){ return x&&String(x.id)===String(rec.id); })){
+      return; /* 同一试卷重试：记录已在云端，幂等成功，不再重复写入 */
+    }
+    if(task){
+      var st=taskStatus(task);
+      if(st==='ended'){ throw new Error('考试已过结束时间，本场成绩无法上传（请联系管理员）'); }
+      var cnt=d.exam_scores.filter(function(x){
+        return x&&String(x.task_id||'')===String(task.id) && String(x.examinee||'').trim()===myName();
+      }).length;
+      if(cnt>=task.max_attempts){
+        throw new Error('云端已存在你本场考试的 '+cnt+' 次记录（可能在其他手机上已交卷），超出限定的 '+task.max_attempts+' 次，本次成绩不能上传');
+      }
+    }
     d.exam_scores.push(rec);
     return cloudPatchData(d);
   });
+}
+
+/* ================= 待考试（管理员布置的限时考试任务） =================
+   任务/分类/次数只认云端 S.data（data.json 的「考试安排」键），不进本机缓存；
+   时间一律用服务器时间（S._srvOffset），次数以云端同任务同姓名记录条数为权威。 */
+function _taskInt(v,dft,min){
+  var n=parseInt(v,10); if(isNaN(n)) n=dft;
+  return Math.max(min==null?0:min,n);
+}
+/* 与电脑端 normalize_exam_task 同口径：缺失字段补默认值 */
+function normTask(t){
+  t=t||{};
+  var n={
+    id:String(t.id||''), name:String(t.name||'未命名考试'), bank:String(t.bank||''),
+    start:String(t.start||''), end:String(t.end||''),
+    max_attempts:_taskInt(t.max_attempts,1,1),
+    pass_score:isNaN(parseFloat(t.pass_score))?60:parseFloat(t.pass_score),
+    total:isNaN(parseFloat(t.total))?100:parseFloat(t.total),
+    minutes:_taskInt(t.minutes,60,0),
+    mode:(t.mode==='顺序出题'?'顺序出题':'随机出题'),
+    shuffleOpts:!!t.shuffleOpts, mix:!!t.mix,
+    final_rule:(t.final_rule==='last'?'last':'max'),
+    deleted:!!t.deleted, types:{}
+  };
+  TYPE_KEYS.forEach(function(ty){
+    var c=(t.types&&typeof t.types[ty]==='object')?t.types[ty]:{};
+    n.types[ty]={on:c.on!==undefined?!!c.on:(ty==='单选题'||ty==='多选题'||ty==='判断题'),
+                 n:String(c.n==null?'':c.n)};
+  });
+  return n;
+}
+function examTasks(){
+  var arr=(S.data&&Array.isArray(S.data['考试安排']))?S.data['考试安排']:[];
+  return arr.filter(function(t){ return t&&typeof t==='object'&&!t.deleted&&t.id; })
+            .map(normTask);
+}
+function taskStatus(t){
+  var now=serverNow(), s=parseDT(t.start), e=parseDT(t.end);
+  if(s&&now<s.getTime()) return 'upcoming';
+  if(e&&now>e.getTime()) return 'ended';
+  return 'ongoing';
+}
+function taskMyRecords(t){
+  var me=myName();
+  if(!me) return [];
+  return ((S.data&&S.data.exam_scores)||[]).filter(function(r){
+    return r&&String(r.task_id||'')===String(t.id) && String(r.examinee||'').trim()===me;
+  }).sort(function(a,b){ return String(a.date||'')<String(b.date||'')?-1:(String(a.date||'')>String(b.date||'')?1:0); });
+}
+function taskRemain(t){ return Math.max(0,t.max_attempts-taskMyRecords(t).length); }
+/* max=最高分（并列取最早，记录已按时间升序）；last=最后一次 */
+function taskFinal(t,recs){
+  if(!recs||!recs.length) return null;
+  if(t.final_rule==='last') return recs[recs.length-1];
+  var best=recs[0];
+  recs.forEach(function(r){ if((Number(r.score)||0)>(Number(best.score)||0)) best=r; });
+  return best;
+}
+function fmtCountdown(ms){
+  var s=Math.max(0,Math.floor(ms/1000));
+  var d=Math.floor(s/86400); s-=d*86400;
+  var core=('0'+Math.floor(s/3600)).slice(-2)+':'+('0'+Math.floor(s%3600/60)).slice(-2)+':'+('0'+(s%60)).slice(-2);
+  return d>0?(d+'天 '+core):core;
+}
+function examStatusBadge(st){
+  var map={ongoing:['进行中','b-mid'],upcoming:['未开始','tag'],ended:['已结束','b-bad']};
+  var m=map[st]||map.ongoing;
+  return '<span class="badge '+m[1]+'">'+m[0]+'</span>';
+}
+function examActionBtn(t,st){
+  if(!myName()) return '<button class="btn" disabled>先到「设置」填写姓名</button>';
+  if(st==='upcoming') return '<button class="btn" disabled>未到开始时间</button>';
+  if(st==='ended') return '<button class="btn" disabled>考试已结束</button>';
+  if(!S.banks[t.bank]) return '<button class="btn" disabled>题库未同步，点下方↻刷新</button>';
+  if(taskRemain(t)<=0) return '<button class="btn" disabled>次数已用完（点卡片看成绩）</button>';
+  return '<button class="btn accent" onclick="event.stopPropagation();startTaskExam(\''+esc(t.id)+'\')">开始考试 · 剩余 '+taskRemain(t)+' 次</button>';
+}
+function examCard(t,st){
+  var recs=taskMyRecords(t), used=recs.length;
+  var ruleTxt=t.final_rule==='last'?'最终取最后一次':'最终取最高分';
+  var h='<div class="card" onclick="renderTaskDetail(\''+esc(t.id)+'\')" style="cursor:pointer">'+
+    '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 style="margin:0">'+esc(t.name)+'</h3>'+examStatusBadge(st)+'</div>'+
+    '<div class="hint" style="margin-top:6px">题库：'+esc(t.bank||'（未指定）')+(S.banks[t.bank]?'':' <span style="color:#DC2626">（题库未同步，暂不能考）</span>')+'</div>'+
+    '<div class="hint">⏰ '+esc(t.start)+' ～ '+esc(t.end)+'</div>'+
+    '<div class="hint">我的次数 '+used+'/'+t.max_attempts+' · 单场 '+(t.minutes?(t.minutes+' 分钟'):'不限时')+' · 满分 '+t.total+' · 合格线 '+t.pass_score+' 分 · '+ruleTxt+'</div>';
+  if(st==='ongoing'){
+    var e=parseDT(t.end);
+    h+='<div class="hint">窗口剩余 <span class="timer" data-cd="'+(e?e.getTime():'')+'" data-kind="end">--:--:--</span></div>';
+  } else if(st==='upcoming'){
+    var s=parseDT(t.start);
+    h+='<div class="hint">距开始 <span class="timer" data-cd="'+(s?s.getTime():'')+'" data-kind="start">--:--:--</span>，共 '+t.max_attempts+' 次机会</div>';
+  } else {
+    var fin=taskFinal(t,recs);
+    h+='<div class="hint">'+(fin?('你的最终成绩：'+fin.score+' 分'+(Number(fin.score)>=t.pass_score?'（合格）':'（未达合格线）')):'你未参加本次考试（缺考）')+' · 点卡片查看详情</div>';
+  }
+  h+=examActionBtn(t,st)+'</div>';
+  return h;
+}
+function _renderExamTasks(){
+  var box=$('page-exams');
+  if(!S.data && !S.demo){
+    box.innerHTML='<div class="card"><h3>待考试</h3><div class="hint">还没有拉取数据，拉取后才能看到管理员布置的考试。</div><button class="btn accent" onclick="pullNow()">立即拉取数据</button></div>';
+    refreshExamBadge(); return;
+  }
+  var tasks=examTasks();
+  var grp={ongoing:[],upcoming:[],ended:[]};
+  tasks.forEach(function(t){ grp[taskStatus(t)].push(t); });
+  grp.ongoing.sort(function(a,b){ return String(a.end)<String(b.end)?-1:1; });
+  grp.upcoming.sort(function(a,b){ return String(a.start)<String(b.start)?-1:1; });
+  grp.ended.sort(function(a,b){ return String(a.end)>String(b.end)?-1:1; });
+  var h='<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'+
+      '<h3 style="margin:0">待考试安排</h3><button class="btn plain" style="margin-top:0" onclick="examRefresh(this)">↻ 刷新</button></div>'+
+      '<div class="hint">在管理员规定的时间窗口内完成考试；窗口结束或次数用完即不能再考。开考时间以云端服务器为准，修改手机时间无效。</div>';
+  if(!myName()) h+='<div class="hint" style="color:#DC2626">未填写姓名：考试次数和成绩按姓名统计，<span style="color:#2563EB;text-decoration:underline" onclick="go(\'set\')">点此去设置</span></div>';
+  h+='</div>';
+  if(!tasks.length){
+    h+='<div class="card"><div class="hint center">暂无待考试安排。管理员在电脑端布置后，这里会自动显示。</div></div>';
+  } else {
+    if(grp.ongoing.length) h+='<h3 style="margin:14px 4px 8px">进行中（'+grp.ongoing.length+'）</h3>'+grp.ongoing.map(function(t){return examCard(t,'ongoing');}).join('');
+    if(grp.upcoming.length) h+='<h3 style="margin:14px 4px 8px">未开始（'+grp.upcoming.length+'）</h3>'+grp.upcoming.map(function(t){return examCard(t,'upcoming');}).join('');
+    if(grp.ended.length) h+='<h3 style="margin:14px 4px 8px">已结束（'+grp.ended.length+'）</h3>'+grp.ended.map(function(t){return examCard(t,'ended');}).join('');
+  }
+  box.innerHTML=h;
+  refreshExamBadge();
+}
+function examRefresh(el){
+  if(S.demo){ toast('演示模式无需刷新'); return; }
+  if(!hasCloudCfg()){ toast('请先在「设置」里配置云端'); return; }
+  if(el){ el.textContent='↻ 刷新中…'; }
+  cloudPull().then(function(){
+    toast('✓ 已刷新到最新安排',1500);
+    go('exams');
+  }).catch(function(e){
+    if(el){ el.textContent='↻ 刷新'; }
+    toast('刷新失败：'+e.message,3500);
+  });
+}
+/* 倒计时每秒跳动；跨过开始/结束点时整页重排，任务自动在三段之间移动 */
+function examTick(){
+  var box=$('page-exams');
+  if(!box||!box.classList.contains('active')) return;
+  var els=box.querySelectorAll('[data-cd]'), flip=false;
+  for(var i=0;i<els.length;i++){
+    var target=parseFloat(els[i].getAttribute('data-cd')), ms=target-serverNow();
+    if(isNaN(target)) continue;
+    if(ms<=0){ flip=true; } else { els[i].textContent=fmtCountdown(ms); }
+  }
+  if(flip){ _renderExamTasks(); }
+}
+setInterval(examTick,1000);
+function renderTaskDetail(id){
+  var t=examTasks().filter(function(x){return String(x.id)===String(id);})[0];
+  go('exams');
+  var box=$('page-exams');
+  if(!t){
+    box.innerHTML='<button class="btn plain" onclick="go(\'exams\')">‹ 返回待考试列表</button><div class="card"><div class="hint">该考试安排已不存在（可能已被管理员删除）。</div></div>';
+    return;
+  }
+  var st=taskStatus(t), recs=taskMyRecords(t), used=recs.length;
+  var ruleTxt=t.final_rule==='last'?'取最后一次':'取最高分';
+  var h='<button class="btn plain" onclick="go(\'exams\')">‹ 返回待考试列表</button>';
+  h+='<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 style="margin:0">'+esc(t.name)+'</h3>'+examStatusBadge(st)+'</div>'+
+    '<div class="hint" style="margin-top:6px">题库：'+esc(t.bank||'（未指定）')+(S.banks[t.bank]?'':' <span style="color:#DC2626">（题库未同步）</span>')+'</div>'+
+    '<div class="hint">⏰ 时间窗口：'+esc(t.start)+' ～ '+esc(t.end)+'</div>'+
+    '<div class="hint">考试机会：'+used+'/'+t.max_attempts+' 次 · 单场时长 '+(t.minutes?(t.minutes+' 分钟'):'不限时')+' · 满分 '+t.total+' 分</div>'+
+    '<div class="hint">合格线：'+t.pass_score+' 分 · 最终成绩规则：'+ruleTxt+' · 出题：'+esc(t.mode)+'</div>';
+  if(st==='ongoing'){
+    var e=parseDT(t.end);
+    h+='<div class="hint">窗口剩余 <span class="timer" data-cd="'+(e?e.getTime():'')+'" data-kind="end">--:--:--</span></div>';
+  } else if(st==='upcoming'){
+    var s=parseDT(t.start);
+    h+='<div class="hint">距开始 <span class="timer" data-cd="'+(s?s.getTime():'')+'" data-kind="start">--:--:--</span></div>';
+  }
+  h+=examActionBtn(t,st)+'</div>';
+  h+='<div class="card"><h3>我的各次成绩（'+used+'/'+t.max_attempts+'）</h3>';
+  if(!used){
+    h+='<div class="hint">你还没有参加本次考试。'+(st==='ended'?'考试已结束，按缺考记录。':'')+'</div>';
+  } else {
+    var all=(S.data&&S.data.exam_scores)||[];
+    recs.forEach(function(r,k){
+      var pass=(Number(r.score)||0)>=t.pass_score;
+      var idx=all.indexOf(r);
+      h+='<div class="menu-item" onclick="showRecord('+idx+')"><div><div class="t">第 '+(k+1)+' 次 <span class="badge '+(pass?'b-good':'b-bad')+'">'+(pass?'合格':'不合格')+'</span></div>'+
+         '<div class="d">'+esc(r.date||'')+' · 得分 '+r.score+'/'+(r.total_score||t.total)+'</div></div><span class="arrow">›</span></div>';
+    });
+    var fin=taskFinal(t,recs);
+    if(fin){
+      var fok=Number(fin.score)>=t.pass_score;
+      h+='<div class="hint" style="margin-top:8px">最终成绩（'+ruleTxt+'）：<b style="font-size:16px;color:'+(fok?'#16A34A':'#DC2626')+'">'+fin.score+'</b> 分'+(fok?'，达到合格线':'，未达合格线 '+t.pass_score+' 分')+'</div>';
+    }
+    if(st==='ongoing' && taskRemain(t)>0 && S.banks[t.bank]){
+      h+='<button class="btn accent" onclick="startTaskExam(\''+esc(t.id)+'\')" style="margin-top:8px">再考一次（剩余 '+taskRemain(t)+' 次）</button>';
+    }
+  }
+  h+='</div>';
+  box.innerHTML=h;
+  window.scrollTo(0,0);
+}
+function startTaskExam(id){
+  if(!myName()){ toast('请先到「设置」填写答题人姓名'); go('set'); return; }
+  if(!S.demo) toast('正在从云端核对考试时间与剩余次数…',1600);
+  cloudPull().then(function(){
+    var t=examTasks().filter(function(x){return String(x.id)===String(id);})[0];
+    if(!t) throw new Error('该考试已被管理员取消或删除');
+    var st=taskStatus(t);
+    if(st==='upcoming') throw new Error('还没到开始时间');
+    if(st==='ended') throw new Error('考试时间已结束');
+    var used=((S.data&&S.data.exam_scores)||[]).filter(function(x){
+      return x&&String(x.task_id||'')===String(t.id) && String(x.examinee||'').trim()===myName();
+    }).length;
+    if(used>=t.max_attempts) throw new Error('你的 '+t.max_attempts+' 次考试机会已用完');
+    if(!S.banks[t.bank]) throw new Error('题库「'+t.bank+'」还没同步到本机（当前网络可能只拿到备用数据），请换网络后点↻刷新重试');
+    var qs=buildExam(t.bank,t);
+    if(!qs) throw new Error('题库中没有与考试设置匹配的题目，请联系管理员');
+    startQuiz(t.bank, qs, myName(), t.minutes, t.total, {task:t, attempt:used+1});
+  }).catch(function(e){
+    toast('无法开考：'+e.message,3600);
+    go('exams');
+  });
+}
+/* 首页角标：进行中且本人仍有次数的任务数 */
+function refreshExamBadge(){
+  var b=$('examBadge');
+  if(!b) return;
+  var n=0;
+  try{ if(S.data){ examTasks().forEach(function(t){ if(taskStatus(t)==='ongoing'&&taskRemain(t)>0) n++; }); } }catch(e){}
+  b.textContent=n; b.style.display=n?'':'none';
 }
 
 /* ================= 错题本 ================= */
@@ -1296,7 +1695,8 @@ function loadRecords(){
     var acc=r.accuracy!==undefined?r.accuracy:(r.total_score?Math.round(r.score/r.total_score*1000)/10:0);
     var lv=r.qualification_level||levelOf(acc);
     var cls=acc>=90?'b-good':(acc>=75?'b-mid':'b-bad');
-    h+='<div class="menu-item" onclick="showRecord('+pair[0]+')"><div><div class="t">'+esc(r.question_bank||'未知题库')+' <span class="badge '+cls+'">'+esc(lv)+'</span></div>'+
+    var taskTag=r.task_id?' <span class="tag">📝 '+esc(r.task_name||'待考试')+' · 第'+(r.attempt||'?')+'次</span>':'';
+    h+='<div class="menu-item" onclick="showRecord('+pair[0]+')"><div><div class="t">'+esc(r.question_bank||'未知题库')+' <span class="badge '+cls+'">'+esc(lv)+'</span>'+taskTag+'</div>'+
        '<div class="d">'+esc(r.date||'')+' · 得分 '+r.score+'/'+r.total_score+'（'+acc+'%）</div></div><span class="arrow">›</span></div>';
   });
   $('page-records').innerHTML=h;
@@ -1621,7 +2021,9 @@ function renderPower(){
   var pv=powerView();
   var srcHint=pv.source==='history'
     ? ('本周数据取自 '+pv.time+' 的计算记录')
-    : '本周尚未在电脑端计算，显示的是电脑端最后一次计算结果';
+    : (pv.source==='latest'
+      ? ('本周尚未在电脑端计算，显示最新记录 '+pv.time+' 的结果')
+      : '本周尚未在电脑端计算，暂无可用数据');
   var h='<div class="card"><h3>本周电量概览</h3><div class="grid2">'+
     '<div class="stat"><div class="v">'+fmtPower(pv.week)+'</div><div class="k">本周电量</div></div>'+
     '<div class="stat"><div class="v">'+fmtPower(pv.last)+'</div><div class="k">上周电量</div></div>'+
